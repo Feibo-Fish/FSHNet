@@ -51,15 +51,17 @@ class SFLayer(nn.Module):
         self.ffn_layers = nn.ModuleList(self.ffn_layers)
     
     def get_direction_attrs(self, src, direction=0):
+        # 按单轴坐标分条带。平移半个条带后，邻近层能覆盖不同的边界。
         if self.shift:
             batch_win_coords = torch.cat([ src.indices[:, :1], (src.indices[:, direction+2:direction+3] + self.win_size // 2) // self.win_size], dim=1) 
         else:
             batch_win_coords = torch.cat([ src.indices[:, :1], src.indices[:, direction+2:direction+3] // self.win_size ], dim=1) 
         
-        _, batch_win_inds = torch.unique(batch_win_coords, return_inverse=True, dim=0)
+        _, batch_win_inds = torch.unique(batch_win_coords, return_inverse=True, dim=0)  # 把 [样本号, 条带号] 映射为组编号
         
-        batch_win_inds, perm = torch.sort(batch_win_inds)
-        counts = torch.bincount(batch_win_inds)
+        batch_win_inds, perm = torch.sort(batch_win_inds)  # 按组排序，使同组体素在内存中连续
+        counts = torch.bincount(batch_win_inds)  # 每组有多少个体素
+        # 通过累计计数得到每组在排序数组中的起始位置。
         offsets = F.pad( torch.cumsum(counts, dim=0), (1,0), mode='constant', value=0)[:-1]
         return counts, offsets, batch_win_inds, perm
 
@@ -67,11 +69,11 @@ class SFLayer(nn.Module):
 
         for i in range(self.directions):
             counts, offsets, win_inds, perm = self.get_direction_attrs(src, i)
-            norm_features = self.self_norm_layers[i](src.features[perm])
+            norm_features = self.self_norm_layers[i](src.features[perm])  # 按组重排，并在注意力前做归一化
             x = checkpoint(self.self_attn_layers[i], norm_features, offsets, counts, win_inds)
             inv_x = x.clone()
-            inv_x[perm] = x
-            src = replace_feature(src, src.features + inv_x)
+            inv_x[perm] = x  # 把注意力输出放回原体素顺序
+            src = replace_feature(src, src.features + inv_x)  # 残差相加，坐标保持原样
 
             src = self.ffn_layers[i](src)
            
@@ -94,7 +96,7 @@ class SelfAttnLayer(nn.Module):
         with autocast(enabled=True, dtype=torch.float32):
             N, C = x.shape
             
-            qkv = self.qkv(x).reshape(N, 3, C)
+            qkv = self.qkv(x).reshape(N, 3, C)  # 一次线性变换生成查询、键和值
 
             q, k, v = qkv.unbind(1)
 
@@ -103,13 +105,13 @@ class SelfAttnLayer(nn.Module):
             q = F.relu(q)
             k = F.relu(k)
 
-            kv = scatter_matmul_kv(k, v, offsets, counts)
-            s = torch_scatter.scatter_add(k, batch_win_inds, dim=0)
+            kv = scatter_matmul_kv(k, v, offsets, counts)  # 组内累积键和值的外积
+            s = torch_scatter.scatter_add(k, batch_win_inds, dim=0)  # 按条带累加键，用于归一化
         
-            y = scatter_matmul_qc(q, kv, offsets, counts)
+            y = scatter_matmul_qc(q, kv, offsets, counts)  # 用每个查询乘所属条带的累积结果
             z = torch.sum(s[batch_win_inds, ...] * q, -1, keepdim=True)
         
-            y = y / (z + eps)
+            y = y / (z + eps)  # 除以查询与组内键之和的内积，eps 防止除零
 
             y = rearrange(y, "n h c -> n (h c)", h=self.num_heads)
             

@@ -133,6 +133,7 @@ class TransFusionHead(nn.Module):
         self.nms_cfg = self.model_cfg.get("NMS_CONFIG",None)
         # query local feature around proposals in Cross-Attention
         self.query_local = self.model_cfg.get("QUERY_LOCAL",False)
+        # 对每个候选只读取附近窗口中的特征和坐标，作为局部注意力输入。
         if self.query_local:
             self.query_radius = self.model_cfg.QUERY_RADIUS
             self.query_range = torch.arange(-self.query_radius, self.query_radius+1)
@@ -168,6 +169,7 @@ class TransFusionHead(nn.Module):
         batch_size = inputs.shape[0]
         lidar_feat = self.shared_conv(inputs)
 
+        # 把 BEV 的空间维展平为网格索引，后面用 gather 取候选特征。
         lidar_feat_flatten = lidar_feat.view(
             batch_size, lidar_feat.shape[1], -1
         )
@@ -176,8 +178,8 @@ class TransFusionHead(nn.Module):
         bev_pos = self.bev_pos.repeat(batch_size, 1, 1)
 
         # query initialization
-        dense_heatmap = self.heatmap_head(lidar_feat)
-        heatmap = dense_heatmap.detach().sigmoid()
+        dense_heatmap = self.heatmap_head(lidar_feat)  # 每个类别在每个 BEV 网格上的原始分数
+        heatmap = dense_heatmap.detach().sigmoid()  # 选候选用概率，热图损失仍使用原始分数
         padding = self.nms_kernel_size // 2
         local_max = torch.zeros_like(heatmap)
         local_max_inner = F.max_pool2d(
@@ -192,16 +194,19 @@ class TransFusionHead(nn.Module):
         elif self.dataset_name == "Waymo":
             local_max[ :, 1, ] = F.max_pool2d(heatmap[:, 1], kernel_size=1, stride=1, padding=0)
             local_max[ :, 2, ] = F.max_pool2d(heatmap[:, 2], kernel_size=1, stride=1, padding=0)
+        # 局部峰值掩码这一步当前被注释，候选直接从热图概率中选。
         # heatmap = heatmap * (heatmap == local_max)
         x_grid, y_grid = heatmap.shape[-2:]
         heatmap = heatmap.view(batch_size, heatmap.shape[1], -1)
  
         # top num_proposals among all classes
+        # 将类别和网格一起排序，每个样本取配置指定数量的候选。
         top_proposals = heatmap.view(batch_size, -1).argsort(dim=-1, descending=True)[
             ..., : self.num_proposals
         ]
-        top_proposals_class = top_proposals // heatmap.shape[-1]
-        top_proposals_index = top_proposals % heatmap.shape[-1]
+        top_proposals_class = top_proposals // heatmap.shape[-1]  # 整除得到类别号
+        top_proposals_index = top_proposals % heatmap.shape[-1]  # 取余得到展平后的 BEV 网格号
+        # 按候选网格索引取特征，作为解码器的初始 query。
         query_feat = lidar_feat_flatten.gather(
             index=top_proposals_index[:, None, :].expand(-1, lidar_feat_flatten.shape[1], -1),
             dim=-1,
@@ -212,7 +217,7 @@ class TransFusionHead(nn.Module):
         one_hot = F.one_hot(top_proposals_class, num_classes=self.num_classes).permute(0, 2, 1)
         
         query_cat_encoding = self.class_encoding(one_hot.float())
-        query_feat += query_cat_encoding
+        query_feat += query_cat_encoding  # 将候选类别编码加入查询特征
 
         query_pos = bev_pos.gather(
             index=top_proposals_index[:, None, :].permute(0, 2, 1).expand(-1, -1, bev_pos.shape[-1]),
@@ -222,6 +227,7 @@ class TransFusionHead(nn.Module):
         query_pos = query_pos.flip(dims=[-1])
         bev_pos = bev_pos.flip(dims=[-1])
         
+        # 对每个候选只读取附近窗口中的特征和坐标，作为局部注意力输入。
         if self.query_local:
             # compute local key 
             top_proposals_x = top_proposals_index // x_grid # bs, num_proposals
@@ -264,6 +270,7 @@ class TransFusionHead(nn.Module):
             query_feat_T = query_feat.permute(0, 2, 1).reshape(batch_size*num_proposals, -1, 1) 
             # bs, num_proposals, 1, 2
             query_pos_T = query_pos.view(-1, 1, query_pos.shape[-1])
+            # 批维暂时合并了样本和候选号，每个候选独立读取自己的局部窗口。
             query_feat_T = self.decoder(
                 query_feat_T, key_feat, query_pos_T, key_pos, key_padding_mask=key_padding_mask
             )
@@ -273,8 +280,8 @@ class TransFusionHead(nn.Module):
             query_feat = self.decoder(
                 query_feat, lidar_feat_flatten, query_pos, bev_pos
             )
-        res_layer = self.prediction_head(query_feat)
-        res_layer["center"] = res_layer["center"] + query_pos.permute(0, 2, 1)
+        res_layer = self.prediction_head(query_feat)  # 用不同预测分支输出类别、尺寸、方向、速度等
+        res_layer["center"] = res_layer["center"] + query_pos.permute(0, 2, 1)  # 把预测的中心偏移加回查询位置
 
         res_layer["query_heatmap_score"] = heatmap.gather(
             index=top_proposals_index[:, None, :].expand(-1, self.num_classes, -1),
@@ -285,16 +292,16 @@ class TransFusionHead(nn.Module):
         return res_layer
 
     def forward(self, batch_dict):
-        feats = batch_dict['spatial_features_2d'].dense()
+        feats = batch_dict['spatial_features_2d'].dense()  # 骨干输出是稀疏 BEV，检测头接收稠密的 [B, C, H, W]
 
         res = self.predict(feats)
         if not self.training:
-            bboxes = self.get_bboxes_v2(res)
+            bboxes = self.get_bboxes_v2(res)  # 推理时解码、筛选并抑制重复框
             batch_dict['final_box_dicts'] = bboxes
         else:
             gt_boxes = batch_dict['gt_boxes']
-            gt_bboxes_3d = gt_boxes[...,:-1]
-            gt_labels_3d =  gt_boxes[...,-1].long() - 1
+            gt_bboxes_3d = gt_boxes[...,:-1]  # 最后一列是类别，其余列是框参数
+            gt_labels_3d =  gt_boxes[...,-1].long() - 1  # 把数据集标签转成从 0 开始的类别号
             loss, tb_dict = self.loss(gt_bboxes_3d, gt_labels_3d, res)
             batch_dict['loss'] = loss
             batch_dict['tb_dict'] = tb_dict
@@ -343,13 +350,14 @@ class TransFusionHead(nn.Module):
         bboxes_tensor = boxes_dict[0]["pred_boxes"]
         gt_bboxes_tensor = gt_bboxes_3d.to(score.device)
 
+        # 用预测框、类别与真实框做一对一匹配，给查询分配训练目标。
         assigned_gt_inds, ious = self.bbox_assigner.assign(
             bboxes_tensor, gt_bboxes_tensor, gt_labels_3d,
             score, self.point_cloud_range,
         )
         pos_inds = torch.nonzero(assigned_gt_inds > 0, as_tuple=False).squeeze(-1).unique()
         neg_inds = torch.nonzero(assigned_gt_inds == 0, as_tuple=False).squeeze(-1).unique()
-        pos_assigned_gt_inds = assigned_gt_inds[pos_inds] - 1
+        pos_assigned_gt_inds = assigned_gt_inds[pos_inds] - 1  # 匹配结果从 1 编号，转成真实框的零基下标
         if gt_bboxes_3d.numel() == 0:
             assert pos_inds.numel() == 0
             pos_gt_bboxes = torch.empty_like(gt_bboxes_3d).view(-1, 9)
@@ -400,7 +408,7 @@ class TransFusionHead(nn.Module):
                 coor_y = (y - self.point_cloud_range[1]) / self.voxel_size[1] / self.feature_map_stride
 
                 center = torch.tensor([coor_x, coor_y], dtype=torch.float32, device=device)
-                center_int = center.to(torch.int32)
+                center_int = center.to(torch.int32)  # 把连续中心坐标转成热图格点
                 centernet_utils.draw_gaussian_to_heatmap(heatmap[gt_labels_3d[idx]], center_int, radius)
 
 
@@ -428,14 +436,14 @@ class TransFusionHead(nn.Module):
 
         one_hot_targets = torch.zeros(*list(labels.shape), self.num_classes+1, dtype=cls_score.dtype, device=labels.device)
         one_hot_targets.scatter_(-1, labels.unsqueeze(dim=-1).long(), 1.0)
-        one_hot_targets = one_hot_targets[..., :-1]
+        one_hot_targets = one_hot_targets[..., :-1]  # 丢掉背景列，背景的所有前景类别目标为零
         loss_cls = self.loss_cls(
             cls_score, one_hot_targets, label_weights
         ).sum() / max(num_pos, 1)
 
         preds = torch.cat([pred_dicts[head_name] for head_name in self.model_cfg.SEPARATE_HEAD_CFG.HEAD_ORDER if head_name != 'iou'], dim=1).permute(0, 2, 1)
         code_weights = self.model_cfg.LOSS_CONFIG.LOSS_WEIGHTS['code_weights']
-        reg_weights = bbox_weights * bbox_weights.new_tensor(code_weights)
+        reg_weights = bbox_weights * bbox_weights.new_tensor(code_weights)  # 对正样本各框参数应用配置权重
 
         loss_bbox = self.loss_bbox(preds, bbox_targets) 
         loss_bbox = (loss_bbox * reg_weights).sum() / max(num_pos, 1)
@@ -487,9 +495,9 @@ class TransFusionHead(nn.Module):
         targets = torch.zeros([bboxes.shape[0], code_size], device=bboxes.device)
         targets[:, 0] = (bboxes[:, 0] - self.point_cloud_range[0]) / (self.feature_map_stride * self.voxel_size[0])
         targets[:, 1] = (bboxes[:, 1] - self.point_cloud_range[1]) / (self.feature_map_stride * self.voxel_size[1])
-        targets[:, 3:6] = bboxes[:, 3:6].log()
+        targets[:, 3:6] = bboxes[:, 3:6].log()  # 尺寸以对数编码，解码时取指数
         targets[:, 2] = bboxes[:, 2]
-        targets[:, 6] = torch.sin(bboxes[:, 6])
+        targets[:, 6] = torch.sin(bboxes[:, 6])  # 方向用 sin 和 cos 两个分量表示
         targets[:, 7] = torch.cos(bboxes[:, 6])
         if code_size == 10:
             targets[:, 8:10] = bboxes[:, 7:]

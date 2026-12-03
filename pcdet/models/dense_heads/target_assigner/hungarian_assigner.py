@@ -110,11 +110,11 @@ class HungarianAssigner3D:
         
 
         # weighted sum of above three costs
-        cost = cls_cost + reg_cost + iou_cost
+        cost = cls_cost + reg_cost + iou_cost  # 每项都是 [候选数, 真实框数]，分别衡量类别、位置和重叠
 
         # 3. do Hungarian matching on CPU using linear_sum_assignment
-        cost = cost.detach().cpu()
-        matched_row_inds, matched_col_inds = linear_sum_assignment(cost)
+        cost = cost.detach().cpu()  # SciPy 在 CPU 上求匹配，此过程不参与反向传播
+        matched_row_inds, matched_col_inds = linear_sum_assignment(cost)  # 返回匹配的候选行和真实框列，每行每列最多使用一次
         matched_row_inds = torch.from_numpy(matched_row_inds).to(bboxes.device)
         matched_col_inds = torch.from_numpy(matched_col_inds).to(bboxes.device)
 
@@ -122,7 +122,7 @@ class HungarianAssigner3D:
         # assign all indices to backgrounds first
         assigned_gt_inds[:] = 0
         # assign foregrounds based on matching results
-        assigned_gt_inds[matched_row_inds] = matched_col_inds + 1
+        assigned_gt_inds[matched_row_inds] = matched_col_inds + 1  # 0 保留给背景，真实框从 1 编号
         assigned_labels[matched_row_inds] = gt_labels[matched_col_inds]
 
         max_overlaps = torch.zeros_like(iou.max(1).values)
