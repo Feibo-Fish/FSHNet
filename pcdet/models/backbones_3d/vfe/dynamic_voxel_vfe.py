@@ -57,22 +57,26 @@ class DynamicVoxelVFE(VFETemplate):
     def forward(self, batch_dict, **kwargs):
         points = batch_dict['points'] # (batch_idx, x, y, z, i, e)
 
+        # 以点云范围下界为原点，按体素尺寸把米换成整数网格坐标。
         points_coords = torch.floor((points[:, [1,2,3]] - self.point_cloud_range[[0,1,2]]) / self.voxel_size[[0,1,2]]).int()
         mask = ((points_coords >= 0) & (points_coords < self.grid_size[[0,1,2]])).all(dim=1)
-        points = points[mask]
+        points = points[mask]  # 剔除落在网格外的点
         points_coords = points_coords[mask]
         points_xyz = points[:, [1, 2, 3]].contiguous()
 
+        # 把样本号和三维坐标编码成一维体素编号，同批次不同样本不会混在一起。
         merge_coords = points[:, 0].int() * self.scale_xyz + \
                        points_coords[:, 0] * self.scale_yz + \
                        points_coords[:, 1] * self.scale_z + \
                        points_coords[:, 2]
 
+        # 去重得到非空体素，unq_inv 记录每个点属哪个体素。
         unq_coords, unq_inv, unq_cnt = torch.unique(merge_coords, return_inverse=True, return_counts=True, dim=0)
 
-        points_mean = torch_scatter.scatter_mean(points_xyz, unq_inv, dim=0)
-        f_cluster = points_xyz - points_mean[unq_inv, :]
+        points_mean = torch_scatter.scatter_mean(points_xyz, unq_inv, dim=0)  # 按体素求点坐标的均值
+        f_cluster = points_xyz - points_mean[unq_inv, :]  # 每个点减去所属体素内点的均值
 
+        # 下面分别计算点相对体素几何中心的 x、y、z 偏移。
         f_center = torch.zeros_like(points_xyz)
         f_center[:, 0] = points_xyz[:, 0] - (points_coords[:, 0].to(points_xyz.dtype) * self.voxel_x + self.x_offset)
         f_center[:, 1] = points_xyz[:, 1] - (points_coords[:, 1].to(points_xyz.dtype) * self.voxel_y + self.y_offset)
@@ -87,10 +91,10 @@ class DynamicVoxelVFE(VFETemplate):
         if self.with_distance:
             points_dist = torch.norm(points[:, 1:4], 2, dim=1, keepdim=True)
             features.append(points_dist)
-        features = torch.cat(features, dim=-1)
+        features = torch.cat(features, dim=-1)  # 拼接原始点属性和两类位置偏移
 
         for pfn in self.pfn_layers:
-            features = pfn(features, unq_inv)
+            features = pfn(features, unq_inv)  # 按体素聚合点特征，最后一层每个体素输出一行
 
         # generate voxel coordinates
         unq_coords = unq_coords.int()
@@ -98,7 +102,7 @@ class DynamicVoxelVFE(VFETemplate):
                                     (unq_coords % self.scale_xyz) // self.scale_yz,
                                     (unq_coords % self.scale_yz) // self.scale_z,
                                     unq_coords % self.scale_z), dim=1)
-        voxel_coords = voxel_coords[:, [0, 3, 2, 1]]
+        voxel_coords = voxel_coords[:, [0, 3, 2, 1]]  # 改成稀疏卷积期望的 [batch, z, y, x]
 
         batch_dict['pillar_features'] = batch_dict['voxel_features'] = features
         batch_dict['voxel_coords'] = voxel_coords
